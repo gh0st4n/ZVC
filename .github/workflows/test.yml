@@ -1,0 +1,87 @@
+name: test
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: lint (sh -n + shellcheck)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: |
+          for f in zvc.sh install.sh uninstall.sh tests/test.sh; do
+            sh -n "$f"
+          done
+      - name: ShellCheck
+        run: shellcheck -s sh zvc.sh install.sh uninstall.sh tests/test.sh
+
+  test:
+    name: offline tests (${{ matrix.shell }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [dash, bash, "busybox sh"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dash busybox-static xz-utils
+      - name: Run tests/test.sh
+        env:
+          SH: ${{ matrix.shell }}
+          # on a v* tag, also verify VERSION / PINNED_REF / PINNED_SHA256 in install.sh
+          ZVC_RELEASE_CHECK: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '0' }}
+          ZVC_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
+        run: sh tests/test.sh
+
+  e2e:
+    name: e2e against ziglang.org (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Use a throw-away install location
+        run: |
+          echo "ZVC_ROOT=$RUNNER_TEMP/zvc" >> "$GITHUB_ENV"
+          echo "ZVC_BIN_DIR=$RUNNER_TEMP/bin" >> "$GITHUB_ENV"
+      - name: Install the latest stable Zig (real index.json, SHA-256 verified)
+        run: |
+          sh zvc.sh -i latest
+          sh zvc.sh -s latest
+          "$ZVC_BIN_DIR/zig" version
+      - name: Install master
+        run: |
+          sh zvc.sh -i master
+          sh zvc.sh -u master -- version
+      - name: Listings
+        run: |
+          sh zvc.sh -l download | head -n 20
+          sh zvc.sh -l system
+      - name: Project pin
+        run: |
+          mkdir -p "$RUNNER_TEMP/proj/sub"
+          ver="$(sh zvc.sh -l system 2>/dev/null | awk '/zig-.*-[0-9]+\.[0-9]+\.[0-9]+ /{n=$1; sub(/^.*-/, "", n); print n; exit}')"
+          echo "$ver" > "$RUNNER_TEMP/proj/.zigversion"
+          cd "$RUNNER_TEMP/proj/sub"
+          sh "$GITHUB_WORKSPACE/zvc.sh" -u -- version
+      - name: Installer and uninstaller from the clone
+        run: |
+          export ZVC_BIN="$RUNNER_TEMP/bin/zvc"
+          sh install.sh
+          "$ZVC_BIN" -v
+          sh uninstall.sh -y
+          test ! -e "$ZVC_BIN"
